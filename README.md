@@ -15,7 +15,7 @@
 |------|------|
 | Framework | Python + Streamlit |
 | Database | Google Sheets (gspread) |
-| Hosting | 사내 컨테이너 (oauth2-proxy 경유) |
+| Hosting | 사내 fdfwtools 플랫폼 (docker compose, nginx 경유) |
 | Scraping | requests + BeautifulSoup4 |
 | Export | openpyxl (Excel) |
 | Test | pytest |
@@ -54,8 +54,10 @@ Streamlit은 **프로젝트 로컬 → 사용자 전역** 순으로 secrets를 �
 
 | 위치 | 용도 |
 |------|------|
-| `~/.streamlit/secrets.toml` | **운영 권장.** 저장소 밖에 있어 브랜치 전환·워크트리 생성에도 자격증명이 유지됩니다. |
+| `~/.streamlit/secrets.toml` | **권장.** 저장소 밖에 있어 브랜치 전환·워크트리 생성에도 자격증명이 유지됩니다. |
 | `<프로젝트>/.streamlit/secrets.toml` | 다른 자격증명으로 테스트할 때. 존재하면 전역보다 우선합니다. |
+
+운영 secrets는 이 위치가 아니라 플랫폼이 관리합니다(아래 "배포").
 
 ```bash
 mkdir -p ~/.streamlit
@@ -88,7 +90,7 @@ password = "관리자 비밀번호"
 - `[spreadsheet].name`: 생성한 Google Sheets 스프레드시트 이름과 동일하게 입력
 - `[admin].name`: Members 시트에 등록된 관리자 이름과 동일하게 입력
 - `[admin].password`: 관리자 로그인 시 사용할 비밀번호
-- `SCRAPER_API_KEY`(선택): ScrapingBee 우회 키. **사내 컨테이너 호스팅에서는 설정하지 않습니다.**
+- `SCRAPER_API_KEY`(선택): ScrapingBee 우회 키. **사내 호스팅에서는 설정하지 않습니다.**
   키가 없으면 `utils/scraper.py`가 자동으로 Yes24 직접 요청(direct 모드)으로 동작합니다.
   Yes24가 해외 IP를 차단하므로 해외 호스팅에서만 필요했던 값입니다.
 
@@ -115,13 +117,17 @@ python scripts/setup_sheets.py
 `MembershipFees` 기록으로 백필합니다(멱등). `Fee_Paid` 컬럼은 제거하지 않고 표시용
 미러로 남습니다.
 
-### 5. 앱 실행
+### 5. 앱 실행 (개발용)
 
 ```bash
 scripts/start_server.sh
 ```
 
 중지는 `scripts/stop_server.sh`, 로그는 `logs/app.log`에서 확인합니다.
+
+> ⚠️ 이 스크립트로 띄우는 서버는 **개발용**이며 운영 트래픽을 받지 않습니다. 재기동해도
+> `https://fdfwtools.vieworks.com/bdbd/`에는 반영되지 않습니다. 운영 반영은 아래 "배포"를 따릅니다.
+> 개발 서버도 운영과 같은 Google Sheets를 쓰므로, 쓰기 동작을 시험하면 운영 데이터가 바뀝니다.
 
 로컬에서 프록시 없이 띄워볼 때는 `.streamlit/config.toml`의 `baseUrlPath` 때문에
 `http://localhost:8501/bdbd/`로 접속해야 합니다.
@@ -146,8 +152,8 @@ scripts/start_server.sh
 │   └── sidebar.py              # 사이드바 렌더링 및 session_state 초기화
 ├── scripts/
 │   ├── setup_sheets.py         # Google Sheets 초기 설정 및 마이그레이션 스크립트
-│   ├── start_server.sh         # 서버 기동 (nohup + 헬스체크)
-│   └── stop_server.sh          # 서버 중지
+│   ├── start_server.sh         # 개발 서버 기동 (nohup + 헬스체크). 운영 아님
+│   └── stop_server.sh          # 개발 서버 중지
 ├── tests/
 │   ├── conftest.py             # 테스트 공통 픽스처
 │   ├── test_scraper.py         # 스크래퍼 테스트
@@ -191,53 +197,55 @@ scripts/start_server.sh
   연간 납부 현황은 연도를 골라 전 회원의 1~4분기 납부 여부와 납부 횟수를 한 표로 보여 줍니다.
 - `Payments` 시트는 도서 본인 부담금 입금용이며 회비와 무관합니다.
 
-## 배포 (사내 컨테이너)
+## 배포 (사내 fdfwtools 플랫폼)
 
 Yes24가 해외 서버 IP와 프록시 경유 접근을 모두 차단하여, Streamlit Community Cloud에서는
-도서 정보 조회가 동작하지 않습니다. 그래서 국내 IP를 쓰는 사내 컨테이너에서 직접 호스팅합니다.
+도서 정보 조회가 동작하지 않습니다. 그래서 국내 IP를 쓰는 사내 fdfwtools 플랫폼에서 호스팅합니다.
 
 ### 구성
 
 ```
 사용자 → https://fdfwtools.vieworks.com/bdbd/
-       → 호스트 nginx → oauth2-proxy (:7000 평문 / :7443 TLS)
-       → 이 앱 127.0.0.1:8501/bdbd/
+       → nginx 컨테이너 (TLS 종료, 라우팅)
+       → bdbd 컨테이너 bdbd:8501/bdbd/   (fdfwtools-bdbd-1)
        → Yes24 직접 요청 (국내 IP)
 ```
 
-- oauth2-proxy는 경로 프리픽스를 **벗기지 않고 그대로 전달**하므로, 이 앱이 직접 `/bdbd/`
-  아래에서 서비스합니다. 관련 설정은 `.streamlit/config.toml`의 `baseUrlPath`입니다.
-- 프록시를 우회한 직접 접근을 막기 위해 `address = "127.0.0.1"`로 loopback에만 바인딩합니다.
+- 플랫폼은 VM의 docker compose 프로젝트 `fdfwtools`이며 `ops` 계정에서 조작합니다.
+  플랫폼 저장소는 `code.vieworks.com/dynamic/fdfwtools-platform`, VM 체크아웃은 `/srv/fdfwtools/platform`입니다.
+  명령의 정본은 플랫폼 [`docs/RUNBOOK.md`](http://code.vieworks.com/dynamic/fdfwtools-platform/-/blob/main/docs/RUNBOOK.md)입니다.
+- 라우팅과 SSO 면제는 플랫폼 `services.json`의 `bdbd` 항목이 정합니다. 이 서비스는 SSO를
+  적용하지 않고 앱 자체의 이름+PIN 인증만 사용합니다.
+- nginx는 경로 프리픽스를 **벗기지 않고 그대로 전달**하므로, 이 앱이 직접 `/bdbd/` 아래에서
+  서비스합니다. 관련 설정은 `.streamlit/config.toml`의 `baseUrlPath`입니다.
+- 이미지는 플랫폼의 `deploy/services/bdbd/Dockerfile`이 정의합니다. 런타임은 **Python 3.14**이고,
+  의존성 버전은 플랫폼의 `deploy/services/bdbd/constraints.txt`가 고정합니다.
+- 운영 secrets는 플랫폼의 `/srv/fdfwtools/secrets/bdbd-secrets.toml`이 컨테이너의
+  `~/.streamlit/secrets.toml`로 붙습니다.
+- 컨테이너 자동 기동·재시작은 docker가 합니다(`restart: unless-stopped`).
 
 ### 배포 절차
 
-1. venv 생성 및 의존성 설치 (위 "2. 의존성 설치")
-2. `.streamlit/secrets.toml` 작성 (위 "3. secrets.toml 설정", `SCRAPER_API_KEY` 제외)
-3. `scripts/start_server.sh` 실행
-4. oauth2-proxy에 라우트 등록 — `/opt/fdfwtools/start.sh`의 `ARGS` 배열에 아래 3줄 추가 후
-   oauth2-proxy 재기동 (**root 권한 필요**)
+1. 변경을 `main`에 머지하고 origin(GitHub)에 푸시합니다. 플랫폼은 GitHub에서 커밋을 받아 빌드합니다.
+2. `ops` 계정에서 배포할 커밋을 지정해 실행합니다.
 
    ```bash
-   --upstream="http://127.0.0.1:8501/bdbd"
-   --upstream="http://127.0.0.1:8501/bdbd/"
-   --skip-auth-route="^/bdbd"
+   cd /srv/fdfwtools/platform
+   bin/deploy.sh bdbd <커밋>          # 빌드 → 태그 기록 → bdbd만 교체 → healthy 대기
    ```
 
-   **`upstream`이 2줄인 이유**: oauth2-proxy는 경로가 `/`로 끝나면 prefix 매칭,
-   아니면 정확 매칭으로 등록합니다. `/bdbd/` 하나만 두면 트레일링 슬래시가 없는
-   `/bdbd` 요청이 이 라우트에 걸리지 않고 catch-all(app1)로 흘러가 app1의 404가 뜹니다.
-   정확 매칭 라우트를 함께 등록하면 `/bdbd`가 이 앱에 도달해
-   `https://fdfwtools.vieworks.com/bdbd/`로 307 리다이렉트됩니다.
+3. 확인합니다. 운영 중인 커밋은 `deploy/.env`의 `BDBD_TAG`(`<커밋 12자리>-<플랫폼 트리 해시>`)입니다.
 
-   `skip-auth-route`도 같은 이유로 `^/bdbd/`가 아닌 `^/bdbd`여야 합니다.
-   (`^/dfpdqa/`로 등록된 기존 라우트는 `/dfpdqa` 접근 시 SSO로 튕깁니다.)
+   ```bash
+   (cd /srv/fdfwtools/platform/deploy && docker compose ps bdbd)   # healthy
+   grep BDBD_TAG /srv/fdfwtools/platform/deploy/.env
+   ```
 
-   이 서비스는 SSO를 적용하지 않고 앱 자체의 이름+PIN 인증만 사용합니다.
+되돌리기는 `bin/deploy.sh rollback bdbd`로 직전 태그로 돌아갑니다.
 
-### 컨테이너 재시작 시
-
-컨테이너에 systemd/cron이 없고 PID 1이 `sleep`이라 자동 기동되지 않습니다.
-재시작 후에는 `scripts/start_server.sh`를 다시 실행해야 합니다.
+- 컨테이너를 교체하면 접속 중인 사용자의 연결이 잠깐 끊깁니다.
+- 의존성을 추가하거나 버전을 올리면 `requirements.txt`와 함께 플랫폼의 `constraints.txt`도
+  바꿔야 운영에 같은 버전이 들어갑니다. `requirements.txt`는 하한만 있습니다.
 
 ## 테스트
 

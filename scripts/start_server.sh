@@ -1,16 +1,12 @@
 #!/bin/bash
-# 독서동호회 도서 구매 신청 서비스 기동 스크립트
+# 독서동호회 도서 구매 신청 서비스 — 개발용 서버 기동 스크립트
 #
-#   사용자 → https://fdfwtools.vieworks.com/bdbd/
-#          → 호스트 nginx → oauth2-proxy(:7000/:7443, /opt/fdfwtools/start.sh)
-#          → 이 앱 127.0.0.1:8501/bdbd/
+# ⚠️ 운영 서버가 아니다. 여기서 띄운 서버(127.0.0.1:8501/bdbd/)는 운영 트래픽을 받지 않으며,
+# 재기동해도 https://fdfwtools.vieworks.com/bdbd/ 에 반영되지 않는다.
+# 운영은 fdfwtools 플랫폼의 bdbd 컨테이너이고 배포는 플랫폼의 bin/deploy.sh로 한다
+# (README "배포" 참고).
 #
-# oauth2-proxy는 경로 프리픽스를 벗기지 않고 그대로 넘기므로, 이 앱이 직접
-# /bdbd/ 아래에서 서비스해야 한다. 해당 설정은 .streamlit/config.toml의
-# baseUrlPath에 있다(포트·바인딩 주소도 같은 파일에서 관리).
-#
-# /opt/fdfwtools/stop.sh는 oauth2-proxy와 app1/app2만 정리하므로, 이 프로세스는
-# dfpdqa와 마찬가지로 SSO 스택 재기동과 무관하게 살아남는다.
+# 경로 프리픽스(baseUrlPath=bdbd)·포트·바인딩 주소는 .streamlit/config.toml에서 관리한다.
 #
 # 사용법:  scripts/start_server.sh
 # 중지:    scripts/stop_server.sh
@@ -30,7 +26,7 @@ if [ ! -x "$VENV/bin/streamlit" ]; then
 fi
 
 # Streamlit은 프로젝트 로컬을 먼저, 없으면 사용자 전역 secrets를 읽는다.
-# 운영에서는 전역에 두어 브랜치·워크트리를 옮겨도 자격증명이 유지되게 한다.
+# 전역에 두면 브랜치·워크트리를 옮겨도 자격증명이 유지된다.
 if [ -f "$PROJECT_DIR/.streamlit/secrets.toml" ]; then
   echo "  secrets: $PROJECT_DIR/.streamlit/secrets.toml (로컬)"
 elif [ -f "$HOME/.streamlit/secrets.toml" ]; then
@@ -38,7 +34,7 @@ elif [ -f "$HOME/.streamlit/secrets.toml" ]; then
 else
   echo "❌ secrets.toml이 없다. 아래 중 한 곳에 두고 다시 실행할 것:"
   echo "   $PROJECT_DIR/.streamlit/secrets.toml"
-  echo "   $HOME/.streamlit/secrets.toml   ← 운영 권장(브랜치 전환에 영향 없음)"
+  echo "   $HOME/.streamlit/secrets.toml   ← 권장(브랜치 전환에 영향 없음)"
   echo "   ※ 사내 호스팅에서는 SCRAPER_API_KEY를 넣지 않는다(Yes24 직접 요청)."
   exit 1
 fi
@@ -65,7 +61,7 @@ sleep 3
 # config.toml의 baseUrlPath와 일치해야 한다
 HEALTH="http://127.0.0.1:8501/bdbd/_stcore/health"
 if curl -sf --max-time 5 "$HEALTH" > /dev/null; then
-  echo "  ✅ 기동됨 → https://fdfwtools.vieworks.com/bdbd/"
+  echo "  ✅ 개발 서버 기동됨 → http://127.0.0.1:8501/bdbd/ (운영 아님)"
   echo "  로그: $LOG"
 else
   echo "  ❌ 헬스체크 실패 ($HEALTH). 로그 확인: $LOG"

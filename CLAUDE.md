@@ -5,13 +5,15 @@
 
 ## 기술 스택
 - **Framework**: Python + Streamlit
-- **Hosting**: 사내 컨테이너 (127.0.0.1:8501, oauth2-proxy 경유 `https://fdfwtools.vieworks.com/bdbd/`)
+- **Hosting**: fdfwtools 플랫폼의 docker compose 서비스 `bdbd` (`https://fdfwtools.vieworks.com/bdbd/`)
 - **Database**: Google Sheets API (gspread, pandas)
 - **Scraping**: requests + BeautifulSoup4
 - **Export**: openpyxl (Excel)
 
 ## 개발 규칙
-- 코드 포맷팅: ruff (자동 hook 적용됨)
+- 코드 포맷팅: ruff. Stop hook은 전역 `ruff`를 부르는데 개발 서버(`~/Club-Book-Order-Service`)에는
+  없어서 실제로는 동작하지 않는다. `.venv/bin/ruff`로 직접 실행하되, 기존 코드와 줄바꿈 기준이 달라
+  `ruff format`이 손대지 않은 줄까지 바꾸므로 변경한 부분만 반영할 것
 - 테스트: pytest
 - 언어: 코드(영문), UI/주석(한국어)
 - secrets.toml은 절대 커밋하지 않을 것
@@ -37,8 +39,8 @@
 │   └── sidebar.py          # 사이드바 및 session_state 초기화
 ├── scripts/
 │   ├── setup_sheets.py     # Google Sheets 초기 설정 및 마이그레이션 스크립트
-│   ├── start_server.sh     # 서버 기동 (nohup + 헬스체크)
-│   └── stop_server.sh      # 서버 중지
+│   ├── start_server.sh     # 개발 서버 기동 (nohup + 헬스체크). 운영 아님
+│   └── stop_server.sh      # 개발 서버 중지
 ├── requirements.txt
 ├── .streamlit/
 │   ├── config.toml         # baseUrlPath="bdbd", loopback 바인딩
@@ -48,21 +50,32 @@
 ```
 
 ## 호스팅 구조
-- Yes24가 해외 IP·프록시를 차단하여 Streamlit Community Cloud에서 사내 컨테이너로 이전함
-- 요청 경로: 호스트 nginx → oauth2-proxy(`/opt/fdfwtools/start.sh`, root 소유) → `127.0.0.1:8501/bdbd/`
-- **oauth2-proxy는 경로 프리픽스를 벗기지 않는다** → `baseUrlPath = "bdbd"` 필수
-- oauth2-proxy는 upstream 경로가 `/`로 끝나면 prefix 매칭, 아니면 정확 매칭으로 등록한다.
-  그래서 `--upstream`을 `/bdbd`와 `/bdbd/` **두 줄** 등록해야 트레일링 슬래시 없는
-  `/bdbd` 요청이 catch-all(app1)로 새지 않는다. `--skip-auth-route`도 `^/bdbd`(슬래시 없이)
-- 이 경로는 SSO를 걸지 않음 (앱 자체 이름+PIN 인증만 사용)
+- Yes24가 해외 IP·프록시를 차단하여 Streamlit Community Cloud에서 사내 호스팅으로 이전함
+- **운영은 fdfwtools 플랫폼의 docker compose 서비스 `bdbd`(컨테이너 `fdfwtools-bdbd-1`)다.**
+  플랫폼 저장소는 `code.vieworks.com/dynamic/fdfwtools-platform`, VM 체크아웃은 `/srv/fdfwtools/platform`이고
+  `ops` 계정에서 조작한다. 배포·복구 명령의 정본은 플랫폼 `docs/RUNBOOK.md`
+- **이 체크아웃(`~/Club-Book-Order-Service`)은 개발용이다.** `scripts/start_server.sh`로 띄우는
+  `127.0.0.1:8501`은 운영 트래픽을 받지 않으며, 재기동해도 운영에 반영되지 않는다
+- 요청 경로: nginx 컨테이너 → `bdbd:8501/bdbd/`. 라우팅과 SSO 면제는 플랫폼 `services.json`의 `bdbd`
+  항목이 정한다(`auth: "skip"` — SSO 없이 앱 자체 이름+PIN 인증만 사용)
+- **nginx는 경로 프리픽스를 벗기지 않는다** → `baseUrlPath = "bdbd"` 필수
+- **배포**: 개발은 워크트리에서 하고 `main`에 머지 → origin(GitHub)에 푸시한 뒤, `ops` 계정에서
+  `cd /srv/fdfwtools/platform && bin/deploy.sh bdbd <커밋>`. 플랫폼이 GitHub에서 그 커밋을 받아
+  이미지를 빌드하고 bdbd만 교체한 뒤 healthy를 기다린다. 되돌리기는 `bin/deploy.sh rollback bdbd`.
+  운영 중인 커밋은 `deploy/.env`의 `BDBD_TAG`(`<커밋 12자리>-<플랫폼 트리 해시>`)로 확인한다
+- 이미지는 플랫폼의 `deploy/services/bdbd/Dockerfile`이 정의한다. 런타임은 **Python 3.14**다
+  (저장소 `.python-version`의 3.12와 다름, 3.14라서 `pandas<3` 고정)
+- **의존성 버전은 플랫폼 `deploy/services/bdbd/constraints.txt`가 고정한다.** `requirements.txt`는
+  하한만 있으므로, 의존성을 추가하거나 버전을 올리면 플랫폼 constraints.txt도 함께 바꿔야 한다
+- 운영 secrets는 플랫폼 `/srv/fdfwtools/secrets/bdbd-secrets.toml`이 컨테이너의
+  `~/.streamlit/secrets.toml`로 붙는다. 자동 기동·재시작은 docker가 한다(`restart: unless-stopped`)
 - `SCRAPER_API_KEY`(ScrapingBee)를 설정하지 않으면 `utils/scraper.py`가 자동으로 direct 모드로 동작함. 사내 호스팅에서는 설정하지 말 것
-- systemd/cron 없음(PID 1이 `sleep`) → 컨테이너 재시작 시 `scripts/start_server.sh` 수동 실행 필요
-- 의존성은 venv 사용 (시스템 Python은 PEP 668로 보호됨), Python 3.14 환경이라 `pandas<3` 고정
-- **secrets는 `~/.streamlit/secrets.toml`(전역)에 둔다.** 저장소 밖이라 브랜치 전환·워크트리
+- 개발 서버의 의존성은 venv 사용 (시스템 Python은 PEP 668로 보호됨)
+- **개발 서버의 secrets는 `~/.streamlit/secrets.toml`(전역)에 둔다.** 저장소 밖이라 브랜치 전환·워크트리
   생성에도 유지된다. Streamlit은 프로젝트 로컬을 먼저 보고 없으면 전역을 읽으므로,
   다른 자격증명으로 테스트할 때만 프로젝트에 `.streamlit/secrets.toml`을 둔다.
   `scripts/setup_sheets.py`도 같은 순서로 탐색한다
-- 운영은 메인 저장소 디렉터리(`main` 브랜치)에서 실행하고, 개발은 워크트리에서 한다
+- 개발 서버와 운영은 **같은 Google Sheets**를 쓴다. 개발 서버에서 쓰기 동작을 시험하면 운영 데이터가 바뀐다
 
 ## 핵심 비즈니스 로직
 - 정산: 동호회 지원금 = floor(min(월 총액 / 2, 30000)), 본인 부담 = 총액 - 지원금
