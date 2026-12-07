@@ -10,7 +10,15 @@ KST = ZoneInfo("Asia/Seoul")
 import pandas as pd
 import streamlit as st
 
-from utils.fee import quarter_label
+from utils.fee import (
+    FEE_PAID,
+    FEE_UNPAID,
+    AnnualFeeTable,
+    build_annual_fee_table,
+    fee_record_years,
+    parse_quarter,
+    quarter_label,
+)
 from utils.scraper import ScrapingError, extract_goods_id, scrape_book_info
 from utils.settlement import calculate_monthly_payment
 from utils.bank_parser import match_deposits_to_members, parse_hana_bank_excel
@@ -430,6 +438,68 @@ with tab3:
 # =============================================================================
 # 탭 4: 회비 관리
 # =============================================================================
+_FEE_CELL_TEXT = {FEE_PAID: "✅", FEE_UNPAID: ""}  # 그 밖(미래 분기)은 "—"
+_FEE_UNPAID_STYLE = "background-color: rgba(255, 75, 75, 0.18)"
+
+
+def _render_annual_fee_table(table: AnnualFeeTable) -> None:
+    """연간 납부 현황표 렌더링 (조회 전용).
+
+    분기별 납부 인원은 열 제목에 붙인다. 표 안에 합계 행을 두면 열 제목 클릭 정렬 때
+    합계 행도 회원 행 사이로 섞여 버리기 때문이다.
+    """
+    columns = {}
+    for q in table.quarters:
+        number = parse_quarter(q)[1]
+        total = table.paid_totals[q]
+        # 미래 분기는 미리 등록한 기록이 있을 때만 인원을 붙인다
+        if q in table.due_quarters or total:
+            columns[q] = f"{number}분기 ({total}명)"
+        else:
+            columns[q] = f"{number}분기"
+
+    records = []
+    for row in table.rows:
+        record = {"이름": row.name if row.is_member else f"{row.name} (비회원)"}
+        for q in table.quarters:
+            record[columns[q]] = _FEE_CELL_TEXT.get(row.statuses[q], "—")
+        record["납부 횟수"] = (
+            f"{row.paid_count} / {row.due_count}" if row.due_count else "—"
+        )
+        records.append(record)
+
+    if not records:
+        st.info(f"{table.year}년에 표시할 회원이 없습니다.")
+        return
+
+    df = pd.DataFrame(records)
+
+    def _highlight_unpaid(frame: pd.DataFrame) -> pd.DataFrame:
+        # 탈퇴자의 빈칸은 미납이라기보다 탈퇴 이후라서 강조하지 않는다
+        styles = pd.DataFrame("", index=frame.index, columns=frame.columns)
+        for i, row in enumerate(table.rows):
+            if not row.is_member:
+                continue
+            for q in table.quarters:
+                if row.statuses[q] == FEE_UNPAID:
+                    styles.iloc[i, styles.columns.get_loc(columns[q])] = (
+                        _FEE_UNPAID_STYLE
+                    )
+        return styles
+
+    st.dataframe(
+        df.style.apply(_highlight_unpaid, axis=None),
+        width="stretch",
+        hide_index=True,
+        # 전원이 스크롤 없이 한 화면에 보이도록 행 수에 맞춘다 (행 35px + 헤더)
+        height=35 * (len(df) + 1) + 3,
+    )
+    st.caption(
+        "✅ 납부 · 빈칸 미납 · — 아직 오지 않은 분기 · "
+        "납부 횟수 = 납부 / 지난 분기와 현재 분기 수"
+    )
+
+
 with tab4:
 
     @st.fragment
@@ -447,7 +517,7 @@ with tab4:
         st.caption(
             "유효 분기는 접수월 기준입니다. 접수월이 다음 분기로 넘어가면 "
             "전 회원이 자동으로 미납 상태가 되고, 이전 분기 기록은 아래 "
-            "'누적 납부 기록'에 그대로 남습니다."
+            "'연간 납부 현황'에 그대로 남습니다."
         )
 
         # --- 납부 대기 리스트 초기화 ---
@@ -590,8 +660,8 @@ with tab4:
 
         st.divider()
 
-        # --- 누적 납부 기록 ---
-        st.markdown("#### 누적 납부 기록")
+        # --- 연간 납부 현황 ---
+        st.markdown("#### 연간 납부 현황")
         all_fee_records = get_fee_records()
         if not all_fee_records:
             st.info("아직 회비 납부 기록이 없습니다.")
@@ -608,37 +678,21 @@ with tab4:
         counts: dict[str, int] = {}
         for rec in all_fee_records:
             counts[rec.quarter] = counts.get(rec.quarter, 0) + 1
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    {"분기": q, "납부 인원": f"{counts.get(q, 0)}명"}
-                    for q in quarters
-                ]
-            ),
-            width="stretch",
-        )
 
-        history_quarter = st.selectbox(
-            "분기 상세",
-            options=quarters,
+        annual_year = st.selectbox(
+            "연도",
+            options=fee_record_years(quarters, quarter),
             index=0,
-            key="fee_history_quarter",
+            format_func=lambda y: f"{y}년",
+            key="fee_annual_year",
         )
-        member_name_set = {m.name for m in fee_members}
-        history_rows = [
-            {
-                "이름": rec.name
-                if rec.name in member_name_set
-                else f"{rec.name} (비회원)",
-                "등록 일시": rec.paid_at or "—",
-            }
-            for rec in all_fee_records
-            if rec.quarter == history_quarter
-        ]
-        if history_rows:
-            st.dataframe(pd.DataFrame(history_rows), width="stretch")
-        else:
-            st.info(f"{history_quarter}에 납부 기록이 없습니다.")
+        annual = build_annual_fee_table(
+            annual_year,
+            [m.name for m in fee_members],
+            [(rec.name, rec.quarter) for rec in all_fee_records],
+            quarter,
+        )
+        _render_annual_fee_table(annual)
 
         st.divider()
 

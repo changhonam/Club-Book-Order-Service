@@ -6,6 +6,11 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from utils.fee import (
+    FEE_FUTURE,
+    FEE_PAID,
+    FEE_UNPAID,
+    build_annual_fee_table,
+    fee_record_years,
     format_quarter,
     month_to_quarter,
     parse_quarter,
@@ -137,3 +142,105 @@ class TestQuarterOrdering:
     def test_year_boundary(self):
         """연말→연초 경계에서도 사전순이 유지된다."""
         assert sorted(["2026-Q1", "2025-Q4"]) == ["2025-Q4", "2026-Q1"]
+
+
+class TestFeeRecordYears:
+    """fee_record_years 테스트"""
+
+    def test_includes_current_year_without_records(self):
+        assert fee_record_years([], "2027-Q1") == [2027]
+
+    def test_record_years_newest_first(self):
+        quarters = ["2025-Q4", "2026-Q1", "2026-Q3"]
+        assert fee_record_years(quarters, "2026-Q4") == [2026, 2025]
+
+    def test_ignores_malformed_quarters(self):
+        assert fee_record_years(["", "2026-Q5", "abc"], "2026-Q2") == [2026]
+
+
+class TestBuildAnnualFeeTable:
+    """build_annual_fee_table 테스트"""
+
+    def _row(self, table, name):
+        return next(r for r in table.rows if r.name == name)
+
+    def test_past_current_and_future_statuses(self):
+        table = build_annual_fee_table(
+            2026, ["김철수"], [("김철수", "2026-Q1")], "2026-Q2"
+        )
+        row = self._row(table, "김철수")
+        assert row.statuses == {
+            "2026-Q1": FEE_PAID,
+            "2026-Q2": FEE_UNPAID,
+            "2026-Q3": FEE_FUTURE,
+            "2026-Q4": FEE_FUTURE,
+        }
+        assert (row.paid_count, row.due_count) == (1, 2)
+        assert table.due_quarters == ["2026-Q1", "2026-Q2"]
+
+    def test_prepaid_future_quarter_shown_but_not_counted(self):
+        # 9월(3분기)에 4분기 회비를 미리 등록한 경우
+        records = [("김철수", "2026-Q3"), ("김철수", "2026-Q4")]
+        table = build_annual_fee_table(2026, ["김철수"], records, "2026-Q3")
+        row = self._row(table, "김철수")
+        assert row.statuses["2026-Q4"] == FEE_PAID
+        assert (row.paid_count, row.due_count) == (1, 3)
+        assert table.paid_totals["2026-Q4"] == 1
+
+    def test_past_year_all_quarters_due(self):
+        table = build_annual_fee_table(
+            2025, ["김철수"], [("김철수", "2025-Q2")], "2026-Q1"
+        )
+        row = self._row(table, "김철수")
+        assert FEE_FUTURE not in row.statuses.values()
+        assert (row.paid_count, row.due_count) == (1, 4)
+
+    def test_future_year_nothing_due(self):
+        table = build_annual_fee_table(2027, ["김철수"], [], "2026-Q4")
+        row = self._row(table, "김철수")
+        assert set(row.statuses.values()) == {FEE_FUTURE}
+        assert row.due_count == 0
+
+    def test_members_sorted_then_former_members(self):
+        records = [("홍길동", "2026-Q1"), ("가나다", "2026-Q1"), ("이몽룡", "2026-Q1")]
+        table = build_annual_fee_table(
+            2026, ["최영", "김철수", "이몽룡"], records, "2026-Q1"
+        )
+        assert [(r.name, r.is_member) for r in table.rows] == [
+            ("김철수", True),
+            ("이몽룡", True),
+            ("최영", True),
+            ("가나다", False),
+            ("홍길동", False),
+        ]
+
+    def test_former_member_only_from_selected_year(self):
+        # 다른 해에만 기록이 있는 탈퇴자는 그 해 표에 나오지 않는다
+        table = build_annual_fee_table(
+            2026, ["김철수"], [("홍길동", "2025-Q4")], "2026-Q1"
+        )
+        assert [r.name for r in table.rows] == ["김철수"]
+
+    def test_totals_ignore_duplicates_and_other_years(self):
+        records = [
+            ("김철수", "2026-Q1"),
+            ("김철수", "2026-Q1"),  # 중복 행
+            ("이영희", "2026-Q1"),
+            ("이영희", "2025-Q1"),  # 다른 해
+            ("", "2026-Q1"),  # 빈 이름
+        ]
+        table = build_annual_fee_table(
+            2026, ["김철수", "이영희"], records, "2026-Q2"
+        )
+        assert table.paid_totals == {
+            "2026-Q1": 2,
+            "2026-Q2": 0,
+            "2026-Q3": 0,
+            "2026-Q4": 0,
+        }
+        assert self._row(table, "김철수").paid_count == 1
+
+    def test_no_members_no_records(self):
+        table = build_annual_fee_table(2026, [], [], "2026-Q1")
+        assert table.rows == []
+        assert table.quarters == ["2026-Q1", "2026-Q2", "2026-Q3", "2026-Q4"]
